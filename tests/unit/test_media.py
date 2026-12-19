@@ -11,6 +11,8 @@ from aiowapy.messaging.media import MediaStorage, MediaTransferError
 from aiowapy.protocol.media import (
     MEDIA_DOCUMENT,
     MEDIA_IMAGE,
+    MEDIA_STICKER,
+    MEDIA_VIDEO,
     MediaConnection,
     MediaError,
     MediaInfo,
@@ -24,18 +26,20 @@ from aiowapy.protocol.messages import encode_media, parse_message
 from aiowapy.protocol.wabinary import Node
 
 
-def media_conn_node() -> Node:
+def media_conn_node(
+    auth: str = "token",
+    ttl: int = 3600,
+    hostname: str | None = None,
+) -> Node:
+    hosts = [hostname] if hostname is not None else ["media1.example", "media2.example"]
     return Node(
         tag="iq",
         attrs={"type": "result"},
         content=[
             Node(
                 tag="media_conn",
-                attrs={"auth": "token", "ttl": "3600"},
-                content=[
-                    Node(tag="host", attrs={"hostname": "media1.example"}),
-                    Node(tag="host", attrs={"hostname": "media2.example"}),
-                ],
+                attrs={"auth": auth, "ttl": str(ttl)},
+                content=[Node(tag="host", attrs={"hostname": host}) for host in hosts],
             )
         ],
     )
@@ -183,6 +187,18 @@ class FakeQuerier:
         return media_conn_node()
 
 
+class ScriptedQuerier:
+    def __init__(self, connections: list[Node]) -> None:
+        self._remaining = list(connections)
+        self.queries: list[Node] = []
+
+    async def query(self, node: Node, *, timeout: float | None = None) -> Node:
+        self.queries.append(node)
+        if not self._remaining:
+            raise AssertionError("the scripted querier ran out of connections")
+        return self._remaining.pop(0)
+
+
 async def test_upload_encrypts_and_returns_location() -> None:
     transport = FakeTransport()
     querier = FakeQuerier()
@@ -211,6 +227,80 @@ async def test_upload_reuses_the_media_connection() -> None:
     await storage.upload(b"one", MEDIA_IMAGE)
     await storage.upload(b"two", MEDIA_IMAGE)
     assert len(querier.queries) == 1
+
+
+async def test_media_connection_cache_hit_before_ttl_deadline() -> None:
+    clock = [1000.0]
+    first = media_conn_node("conn-a", 50, "media-a.example")
+    querier = ScriptedQuerier([first])
+    storage = MediaStorage(
+        querier,
+        FakeTransport(),
+        clock=lambda: clock[0],
+        id_factory=lambda: "id",
+    )
+
+    first_conn = await storage.connection()
+    assert first_conn.auth == "conn-a"
+    assert first_conn.ttl == 50
+    assert len(querier.queries) == 1
+
+    clock[0] = 1024.0
+    cached = await storage.connection()
+    assert cached is first_conn
+    assert len(querier.queries) == 1
+
+
+async def test_media_connection_refetches_at_ttl_deadline() -> None:
+    clock = [1000.0]
+    first = media_conn_node("conn-a", 50, "media-a.example")
+    second = media_conn_node("conn-b", 70, "media-b.example")
+    third = media_conn_node("conn-c", 60, "media-c.example")
+    querier = ScriptedQuerier([first, second, third])
+    storage = MediaStorage(
+        querier,
+        FakeTransport(),
+        clock=lambda: clock[0],
+        id_factory=lambda: "id",
+    )
+
+    first_conn = await storage.connection()
+    clock[0] = 1050.0
+    second_conn = await storage.connection()
+    assert second_conn is not first_conn
+    assert second_conn.auth == "conn-b"
+    assert len(querier.queries) == 2
+
+    clock[0] = 1121.0
+    third_conn = await storage.connection()
+    assert third_conn is not second_conn
+    assert third_conn.auth == "conn-c"
+    assert len(querier.queries) == 3
+
+
+async def test_media_connection_refresh_forces_replacement_and_reuse() -> None:
+    clock = [1000.0]
+    first = media_conn_node("conn-a", 50, "media-a.example")
+    second = media_conn_node("conn-b", 80, "media-b.example")
+    querier = ScriptedQuerier([first, second])
+    storage = MediaStorage(
+        querier,
+        FakeTransport(),
+        clock=lambda: clock[0],
+        id_factory=lambda: "id",
+    )
+
+    first_conn = await storage.connection()
+    clock[0] = 1010.0
+    refreshed = await storage.connection(refresh=True)
+    assert refreshed is not first_conn
+    assert refreshed.auth == "conn-b"
+    assert len(querier.queries) == 2
+
+    clock[0] = 1020.0
+    again = await storage.connection()
+    assert again is refreshed
+    assert len(querier.queries) == 2
 
 
 async def test_upload_rejects_empty_files() -> None:
@@ -265,3 +355,123 @@ async def test_download_requires_key_material() -> None:
     storage = MediaStorage(FakeQuerier(), FakeTransport())
     with pytest.raises(MediaTransferError):
         await storage.download(sample_info(media_key=b"", file_enc_sha256=b""))
+
+
+def test_video_message_roundtrip() -> None:
+    info = sample_info(
+        media_type=MEDIA_VIDEO,
+        mime_type="video/mp4",
+        seconds=30,
+        width=1920,
+        height=1080,
+        caption="holiday clip",
+    )
+    parsed = parse_message(encode_media(info))
+    assert parsed.media is not None
+    media = parsed.media
+    assert media.media_type == "video"
+    assert media.url == info.url
+    assert media.mime_type == "video/mp4"
+    assert media.seconds == 30
+    assert media.width == 1920
+    assert media.height == 1080
+    assert media.caption == "holiday clip"
+    assert media.media_key == info.media_key
+    assert media.file_sha256 == info.file_sha256
+    assert media.file_enc_sha256 == info.file_enc_sha256
+    assert media.direct_path == info.direct_path
+
+
+def test_video_message_roundtrip_without_caption() -> None:
+    info = sample_info(
+        media_type=MEDIA_VIDEO,
+        mime_type="video/quicktime",
+        seconds=15,
+        width=1280,
+        height=720,
+        caption=None,
+    )
+    parsed = parse_message(encode_media(info))
+    assert parsed.media is not None
+    media = parsed.media
+    assert media.media_type == "video"
+    assert media.mime_type == "video/quicktime"
+    assert media.seconds == 15
+    assert media.width == 1280
+    assert media.height == 720
+    assert media.caption is None
+    assert media.media_key == info.media_key
+    assert media.file_sha256 == info.file_sha256
+
+
+def test_sticker_message_roundtrip() -> None:
+    info = sample_info(
+        media_type=MEDIA_STICKER,
+        mime_type="image/webp",
+        width=512,
+        height=512,
+    )
+    parsed = parse_message(encode_media(info))
+    assert parsed.media is not None
+    media = parsed.media
+    assert media.media_type == "sticker"
+    assert media.url == info.url
+    assert media.mime_type == "image/webp"
+    assert media.width == 512
+    assert media.height == 512
+    assert media.media_key == info.media_key
+    assert media.file_sha256 == info.file_sha256
+    assert media.file_enc_sha256 == info.file_enc_sha256
+    assert media.direct_path == info.direct_path
+
+
+def test_sticker_message_roundtrip_with_dimensions() -> None:
+    info = sample_info(
+        media_type=MEDIA_STICKER,
+        mime_type="image/webp",
+        width=300,
+        height=200,
+        file_length=10240,
+    )
+    parsed = parse_message(encode_media(info))
+    assert parsed.media is not None
+    media = parsed.media
+    assert media.media_type == "sticker"
+    assert media.width == 300
+    assert media.height == 200
+    assert media.file_length == 10240
+    assert media.media_key == info.media_key
+    assert media.file_sha256 == info.file_sha256
+    assert media.file_enc_sha256 == info.file_enc_sha256
+
+
+def test_video_and_sticker_key_hash_roundtrip() -> None:
+    video_info = sample_info(
+        media_type=MEDIA_VIDEO,
+        mime_type="video/mp4",
+        seconds=10,
+        width=640,
+        height=480,
+        media_key=b"v" * 32,
+        file_sha256=b"vs" * 16,
+        file_enc_sha256=b"ve" * 16,
+    )
+    sticker_info = sample_info(
+        media_type=MEDIA_STICKER,
+        mime_type="image/webp",
+        width=256,
+        height=256,
+        media_key=b"s" * 32,
+        file_sha256=b"ss" * 16,
+        file_enc_sha256=b"se" * 16,
+    )
+    video_parsed = parse_message(encode_media(video_info))
+    sticker_parsed = parse_message(encode_media(sticker_info))
+    assert video_parsed.media is not None
+    assert sticker_parsed.media is not None
+    assert video_parsed.media.media_key == b"v" * 32
+    assert video_parsed.media.file_sha256 == b"vs" * 16
+    assert video_parsed.media.file_enc_sha256 == b"ve" * 16
+    assert sticker_parsed.media.media_key == b"s" * 32
+    assert sticker_parsed.media.file_sha256 == b"ss" * 16
+    assert sticker_parsed.media.file_enc_sha256 == b"se" * 16
